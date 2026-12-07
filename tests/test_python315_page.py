@@ -472,7 +472,8 @@ def test_build_writes_every_project_page_with_its_tags_and_sitemap_entry(tmp_pat
         assert found["og:image"] == f"{page_mod.BASE}og.png"  # no card installed: the site's own
         assert found["twitter:card"] == "summary_large_image" and "twitter:image" not in found
         assert f'content="{html.escape(page_mod.build_pages.CSP, quote=True)}"' in out
-    assert sitemap.count("<loc>") == 1 + 1 + len(sample()["projects"])  # the site, the page and each project
+    assert sitemap.count(f"<loc>{page_mod.WANTED_URL}</loc>") == 1
+    assert sitemap.count("<loc>") == 3 + len(sample()["projects"])  # the site, both index pages and each project
 
 
 def test_share_cards_makes_a_card_for_each_project_from_the_same_data(tmp_path):
@@ -853,3 +854,74 @@ def test_the_build_loads_the_upstream_file_and_links_without_it_changes_nothing(
         assert "upstream:" not in out
     finally:
         page_mod.UPSTREAM = {}
+
+
+def test_wanted_ranking_counts_each_repo_once_and_breaks_ties_by_known_downloads():
+    data = sample()
+    # The same distribution appears twice across target groups and with a different PyPI spelling.
+    a, b, c = (
+        project("team/a", 90, dict(ALL_FAIL), [blocker("slow_pkg", "1"), blocker("Slow-Pkg", "2"), blocker("zeta", "1")]),
+        project("team/b", 60, dict(ALL_FAIL), [blocker("slow_pkg", "1"), blocker("zero", "1")]),
+        project("team/c", 30, dict(ALL_FAIL), [blocker("zeta", "1", fixed_in="2"), blocker("unknown", "1")]),
+    )
+    a["downloads_last_month"], b["downloads_last_month"] = 150, 0
+    data["projects"] = [a, b, c]
+    ranked = page_mod.wanted_packages(data)
+    assert [page_mod.build_pages.canonical(row["name"]) for row in ranked] == ["slow-pkg", "zeta", "zero", "unknown"]
+    slow, zeta, zero, unknown = ranked
+    assert (len(slow["projects"]), slow["stars"], slow["downloads"], slow["reported"]) == (2, 150, 150, 2)
+    assert (zeta["stars"], zeta["downloads"], zeta["reported"]) == (120, 150, 1)
+    assert zero["downloads"] == 0 and unknown["downloads"] is None
+    table = page_mod._packages_table(ranked)
+    assert "Available in 2 for some affected requirements" in table
+    assert "<td>0</td>" in table and "<td>Unknown</td>" in table
+    b["downloads_last_month"] = 32
+    assert page_mod.wanted_packages(data)[0]["downloads"] == 182
+    c["downloads_last_month"] = 99
+    assert page_mod.wanted_packages(data)[0]["name"] == "zeta"
+    assert page_mod.top_blocker(data) == ("zeta", 2)
+
+
+def test_most_wanted_page_card_and_sitemap_share_the_winner(tmp_path, monkeypatch):
+    monkeypatch.setattr(page_mod, "UPSTREAM", {})
+    path = tmp_path / "projects.json"
+    data = sample()
+    data["projects"][1]["downloads_last_month"] = 75
+    path.write_text(json.dumps(data), encoding="utf-8")
+    (tmp_path / "python-3.15-upstream.json").write_text(
+        json.dumps({"schema": 1, "generated": "2026-12-07", "packages": {"onnxruntime": upstream_entry()}, "none_found": []}),
+        encoding="utf-8",
+    )
+    site = tmp_path / "site"
+    main = page_mod.build(path, site)
+    dest = main.parent / "most-wanted"
+    card = page_mod.most_wanted_card(data)
+    text = (dest / "index.html").read_text(encoding="utf-8")
+    assert card["headline"] == "onnxruntime is blocking 2 popular projects on Python 3.15"
+    assert card["headline"] in text
+    assert f'<link rel="canonical" href="{page_mod.URL}most-wanted/">' in text
+    assert 'href="most-wanted/"' in main.read_text(encoding="utf-8")
+    assert card["image"] not in text
+    assert 'href="../p/onnx/user-a/"' in text and 'href="../p/onnx/user-b/"' in text
+    assert "1,500" in text and "75" in text and "1 of 2" in text
+    assert "upstream: owner/repo#1" in text and "Yes, from 3.1.2" in text
+    (dest / "og.png").write_bytes(b"installed")
+    page_mod.build(path, site)
+    text = (dest / "index.html").read_text(encoding="utf-8")
+    assert card["image"] in text and html.escape(card["alt"], quote=True) in text
+    assert (site / "sitemap.xml").read_text(encoding="utf-8").count(f"<loc>{page_mod.URL}most-wanted/</loc>") == 1
+    assert check_tables(text) == ["The packages that block them"]
+
+
+def test_committed_wanted_card_and_ranking_cover_only_measured_downloads():
+    data = page_mod.load(DATA)
+    first = page_mod.wanted_packages(data)[0]
+    assert (first["name"], len(first["projects"]), first["stars"], first["downloads"], first["reported"]) == (
+        "onnxruntime", 6, 413986, 205027, 4
+    )
+    card = page_mod.most_wanted_card(data)
+    assert card["headline"] == "onnxruntime is blocking 6 popular projects on Python 3.15"
+    assert "205,027" in card["alt"] and "4 of 6" in card["alt"]
+    data["projects"] = []
+    assert page_mod.wanted_packages(data) == []
+    assert "No projects" in page_mod.most_wanted_card(data)["headline"]

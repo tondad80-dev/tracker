@@ -31,6 +31,7 @@ else:
 
 BASE = build_pages.BASE_URL
 URL = f"{BASE}python-3.15/"
+WANTED_URL = f"{URL}most-wanted/"
 ROOT = "../"
 TITLE = "Popular Python projects on Python 3.15"
 TARGETS = ("linux-x86_64", "macos-arm64", "win-amd64")
@@ -302,16 +303,39 @@ def numbers(data: dict) -> dict[str, int]:
     }
 
 
+def wanted_packages(data: dict) -> list[dict]:
+    """Rank distributions by unique affected projects, then their measured monthly downloads."""
+    by_package: dict[str, list[tuple[dict, dict]]] = {}
+    for project in blocked(data):
+        for blocker in project["blockers"]:
+            key = build_pages.canonical(blocker["package"])
+            by_package.setdefault(key, []).append((project, blocker))
+
+    rows = []
+    for key, entries in by_package.items():
+        unique = {project["repo"].lower(): project for project, _ in entries}
+        projects = sorted(unique.values(), key=lambda p: (-p["stars"], p["repo"].lower()))
+        reported = [p["downloads_last_month"] for p in projects if "downloads_last_month" in p]
+        blockers = [b for _, b in entries]
+        rows.append({
+            "key": key, "name": blockers[0]["package"], "projects": projects,
+            "stars": sum(p["stars"] for p in projects),
+            "downloads": sum(reported) if reported else None, "reported": len(reported),
+            "releases": sorted({b["fixed_in"] for b in blockers if b["fixed_in"]}),
+            "waiting": any(not b["fixed_in"] for b in blockers),
+            "python_bound": all(b.get("requires_python") for b in blockers),
+        })
+    # Unknown download totals rank below a measured zero. The package key breaks exact ties.
+    return sorted(rows, key=lambda row: (
+        -len(row["projects"]),
+        -(row["downloads"] if row["downloads"] is not None else -1),
+        row["key"],
+    ))
+
+
 def top_blocker(data: dict) -> tuple[str, int]:
-    """The package that blocks the most projects (ties: the first in name order), and how many; ("", 0) if none."""
-    count: dict[str, int] = {}
-    for p in blocked(data):
-        for name in {b["package"] for b in p["blockers"]}:
-            count[name] = count.get(name, 0) + 1
-    if not count:
-        return "", 0
-    name = min(count, key=lambda n: (-count[n], n.lower()))
-    return name, count[name]
+    rows = wanted_packages(data)
+    return (rows[0]["name"], len(rows[0]["projects"])) if rows else ("", 0)
 
 
 def best_known(data: dict, most: int = 4) -> list[str]:
@@ -465,38 +489,81 @@ def _blocked_table(data: dict) -> str:
     )
 
 
-def _packages_table(data: dict) -> str:
+def _download_total(row: dict) -> str:
+    total = row["downloads"]
+    if total is None:
+        return "Unknown"
+    count = len(row["projects"])
+    coverage = f" ({row['reported']} of {count} projects)" if row["reported"] < count else ""
+    return f"{total:,}{coverage}"
+
+
+def _packages_table(ranked: list[dict], project_prefix: str = "p/") -> str:
     e = html.escape
-    by: dict[str, list[dict]] = {}
-    fixed: dict[str, str | None] = {}
-    for p in blocked(data):
-        for b in p["blockers"]:
-            by.setdefault(b["package"], []).append(p)
-            if b["fixed_in"] and (b["package"] not in fixed or fixed[b["package"]] is None):
-                fixed[b["package"]] = b["fixed_in"]
-            fixed.setdefault(b["package"], b["fixed_in"])
+    upstream_by_key = {build_pages.canonical(name): entry for name, entry in UPSTREAM.items()}
     rows = []
-    for name in sorted(by, key=lambda n: (-len(by[n]), n.lower())):
+    for row in ranked:
         projects = ", ".join(
-            f'<a href="p/{e(p["repo"], quote=True)}/">{e(p["repo"])}</a>' for p in sorted(by[name], key=lambda p: -p["stars"])
+            f'<a href="{project_prefix}{e(p["repo"], quote=True)}/">{e(p["repo"])}</a>' for p in row["projects"]
         )
-        entry = UPSTREAM.get(name)
-        upstream = (
-            f' (<a href="{e(entry["url"], quote=True)}">upstream: {e(entry["upstream"])}</a>)' if entry and not fixed[name] else ""
+        entry = upstream_by_key.get(row["key"])
+        upstream = f' (<a href="{e(entry["url"], quote=True)}">upstream: {e(entry["upstream"])}</a>)' if entry else ""
+        releases = ", ".join(e(v) for v in row["releases"])
+        if not releases:
+            status = "No compatible release recorded (Requires-Python)" if row["python_bound"] else "No: waiting on its maintainers"
+        elif row["waiting"]:
+            status = f"Available in {releases} for some affected requirements; others still wait"
+        elif row["python_bound"]:
+            status = f"Yes: {releases} allows Python 3.15"
+        elif len(row["releases"]) == 1:
+            status = f"Yes, from {releases}: pins keep these projects on older releases"
+        else:
+            status = f"Yes, in {releases}, depending on the affected project"
+        rows.append(
+            f'<tr><th scope="row"><code>{e(row["name"])}</code></th><td>{len(row["projects"]):,}</td>'
+            f'<td>{row["stars"]:,}</td><td>{_download_total(row)}</td><td>{projects}</td><td>{status}{upstream}</td></tr>'
         )
-        status = (
-            f"Yes, from {e(fixed[name])}: pins keep these projects on older releases"
-            if fixed[name]
-            else f"No: waiting on its maintainers{upstream}"
-        )
-        rows.append(f'<tr><th scope="row"><code>{e(name)}</code></th><td>{len(by[name]):,}</td><td>{projects}</td><td>{status}</td></tr>')
     return (
         build_campaigns.table_open("The packages that block them", "caption-packages")
-        + '<thead><tr><th scope="col">Package</th><th scope="col">Projects</th><th scope="col">Which</th>'
+        + '<thead><tr><th scope="col">Package</th><th scope="col">Projects</th><th scope="col">Combined GitHub stars</th>'
+        '<th scope="col">Project PyPI downloads last month</th><th scope="col">Which projects</th>'
         '<th scope="col">Has a Python 3.15 wheel?</th></tr></thead><tbody>'
         + "".join(rows)
         + "</tbody></table></div>"
     )
+
+
+def _wanted_headline(data: dict, ranked: list[dict]) -> str:
+    if not ranked:
+        return f"No projects are blocked on Python {data['python']} in this snapshot"
+    first = ranked[0]
+    count = len(first["projects"])
+    return f"{first['name']} is blocking {_plural(count, 'popular project', 'popular projects')} on Python {data['python']}"
+
+
+def most_wanted_card(data: dict) -> dict:
+    ranked = wanted_packages(data)
+    lines = []
+    if ranked:
+        first = ranked[0]
+        lines.append(f"{first['stars']:,} combined GitHub stars")
+        if first["downloads"] is not None:
+            lines.append(f"Monthly PyPI downloads: {_download_total(first)}")
+    return build_platform_pages.share_card(
+        WANTED_URL, "Most-wanted wheels", _wanted_headline(data, ranked), lines, "freethreaded"
+    )
+
+
+def most_wanted_page(data: dict, preview: dict | None = None) -> str:
+    ranked = wanted_packages(data)
+    content = (
+        "<p>Each project counts once per package across all checked platforms. Packages are sorted by projects blocked, "
+        "then by the sum of known PyPI downloads of those projects last month. Missing counts are shown in the table.</p>"
+        + _packages_table(ranked, "../p/")
+        + '<p><a href="../">All Python 3.15 projects</a> · <a href="../#method">How the projects were checked</a></p>'
+    )
+    title = f"Most-wanted wheels for Python {data['python']}"
+    return _snapshot_page(data, title, title, _wanted_headline(data, ranked), content, WANTED_URL, "../../", preview)
 
 
 def _working_table(data: dict) -> str:
@@ -576,7 +643,6 @@ def page(data: dict, preview: dict | None = None) -> str:
     summary = lede(data)
     n = numbers(data)
     name, many = top_blocker(data)
-    meta = _meta(data)
     content = (
         f'<section aria-labelledby="blocked"><h2 id="blocked">Still blocked on Python {e(data["python"])}</h2>'
         f"<p>{n['blocked']:,} projects, {n['everywhere']:,} of them on all three platforms. <strong>Blocked by</strong> "
@@ -588,7 +654,8 @@ def page(data: dict, preview: dict | None = None) -> str:
         + '<section aria-labelledby="packages"><h2 id="packages">The packages behind them</h2>'
         f"<p><code>{e(name)}</code> alone blocks {_plural(many, 'project', 'projects')}. For the packages with a "
         "Python 3.15 wheel already out, the fix is a newer pin, in the project or in one of its dependencies.</p>"
-        + _packages_table(data)
+        + '<p><a href="most-wanted/">Most-wanted Python 3.15 wheels by affected projects and downloads</a></p>'
+        + _packages_table(wanted_packages(data))
         + "</section>"
         + CHECK
         + f'<section aria-labelledby="working"><h2 id="working">Installing from wheels on Python {e(data["python"])}</h2>'
@@ -639,25 +706,30 @@ def page(data: dict, preview: dict | None = None) -> str:
         + "</section>"
         + f'<p><a href="{ROOT}platforms/">Wheel coverage by platform</a> · <a href="{ROOT}">Search packages</a></p>'
     )
+    return _snapshot_page(data, TITLE, f"Can you install it on Python {data['python']}?", summary, content, URL, ROOT, preview)
+
+
+def _snapshot_page(data: dict, title: str, headline: str, summary: str, content: str, url: str, root: str, preview: dict | None) -> str:
+    e = html.escape
     return f"""<!doctype html>
 <html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta http-equiv="Content-Security-Policy" content="{e(build_pages.CSP, quote=True)}">
-  <title>{e(TITLE)}</title>
+  <title>{e(title)}</title>
   <meta name="description" content="{e(summary, quote=True)}">
-{build_campaigns.og_tags(TITLE, summary, URL, preview)}
-  <link rel="canonical" href="{e(URL, quote=True)}">
-{build_campaigns.stylesheets(ROOT)}
-  <link rel="icon" href="{ROOT}favicon.svg" type="image/svg+xml">
+{build_campaigns.og_tags(title, summary, url, preview)}
+  <link rel="canonical" href="{e(url, quote=True)}">
+{build_campaigns.stylesheets(root)}
+  <link rel="icon" href="{root}favicon.svg" type="image/svg+xml">
 </head>
 <body>
-{build_campaigns.site_header(ROOT)}
+{build_campaigns.site_header(root)}
   <header class="wrap" id="page_content">
-    <h1>Can you install it on Python {e(data["python"])}?</h1>
+    <h1>{e(headline)}</h1>
     <p class="lede">{e(summary)}</p>
-    {meta}
+    {_meta(data)}
   </header>
   <main class="wrap">{content}</main>
 {build_campaigns.FOOTER}
@@ -1110,7 +1182,11 @@ def build(data_path: Path, site: Path, coverage: Path | None = None) -> Path:
     preview = card(data) if (out / "og.png").is_file() else None
     path = out / "index.html"
     path.write_text(page(data, preview), encoding="utf-8")
-    urls = [URL]
+    wanted = out / "most-wanted"
+    wanted.mkdir(exist_ok=True)
+    wanted_preview = most_wanted_card(data) if (wanted / "og.png").is_file() else None
+    (wanted / "index.html").write_text(most_wanted_page(data, wanted_preview), encoding="utf-8")
+    urls = [URL, WANTED_URL]
     for p in data["projects"]:  # check() has made sure each repo is a safe OWNER/NAME
         folder = out / "p" / p["repo"]
         folder.mkdir(parents=True, exist_ok=True)
